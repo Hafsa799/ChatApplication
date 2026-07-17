@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">ChatApp</string>
+
+    <string name="email_hint">Enter Email</string>
+    <string name="password_hint">Enter Password</string>
+    <string name="login">Login</string>
+</resources>
