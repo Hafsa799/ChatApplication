@@ -42,28 +42,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import android.content.Intent
 import android.media.MediaRecorder
 import android.media.MediaPlayer
 import android.os.Build
-
-enum class MessageType {
-    TEXT, IMAGE, FILE, AUDIO
-}
-
-data class Message(
-    val messageId: String = "",
-    val text: String = "",
-    val senderId: String = "",
-    val receiverId: String = "",
-    val timestamp: Long = 0,
-    val isEdited: Boolean = false,
-    val deletedFor: List<String> = listOf(),
-    val replyTo: String? = null,
-    val replyText: String? = null,
-    val type: String = "TEXT",
-    val fileUrl: String? = null,
-    val fileName: String? = null
-)
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.clickable
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,15 +62,6 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     val currentUser = auth.currentUser?.uid ?: ""
 
-    // Permission check state
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        if (!isGranted) {
-            Toast.makeText(context, "Microphone permission required", Toast.LENGTH_SHORT).show()
-        }
-    }
-
     var messageText by remember { mutableStateOf("") }
     var messages by remember { mutableStateOf(listOf<Message>()) }
     var receiverInfo by remember { mutableStateOf<User?>(null) }
@@ -96,6 +72,9 @@ fun ChatScreen(
 
     val listState = rememberLazyListState()
     val roomId = if (currentUser < receiverId) "${currentUser}_$receiverId" else "${receiverId}_$currentUser"
+
+    // Image Viewer State
+    var fullScreenImageUrl by remember { mutableStateOf<String?>(null) }
 
     // Image/File/Voice States
     var isUploading by remember { mutableStateOf(false) }
@@ -109,6 +88,18 @@ fun ChatScreen(
     
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let { uploadFile(it, MessageType.FILE, context, db, roomId, currentUser, receiverId, replyingToMessage) { replyingToMessage = null } }
+    }
+
+    // Permission check for microphone
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            // Re-trigger the logic if possible or tell user to click again
+            Toast.makeText(context, "Permission granted. Click again to record.", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Microphone permission required", Toast.LENGTH_SHORT).show()
+        }
     }
 
     // Fetch Receiver Info
@@ -259,8 +250,42 @@ fun ChatScreen(
                         onReply = {
                             replyingToMessage = msg
                             editingMessage = null
+                        },
+                        onImageClick = { url ->
+                            fullScreenImageUrl = url
+                        },
+                        onFileClick = { url ->
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                context.startActivity(intent)
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Cannot open file", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     )
+                }
+            }
+
+            // Image Viewer Dialog
+            if (fullScreenImageUrl != null) {
+                Dialog(
+                    onDismissRequest = { fullScreenImageUrl = null },
+                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black)
+                            .clickable { fullScreenImageUrl = null },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AsyncImage(
+                            model = fullScreenImageUrl,
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Fit
+                        )
+                    }
                 }
             }
 
@@ -333,7 +358,7 @@ fun ChatScreen(
                         Icon(Icons.Default.AttachFile, contentDescription = "File", tint = MaterialTheme.colorScheme.primary)
                     }
 
-                    IconButton(onClick = { /* Toggle simple emoji picker or insert one */ messageText += "😊" }) {
+                    IconButton(onClick = { messageText += "😊" }) {
                         Icon(Icons.Default.SentimentSatisfiedAlt, contentDescription = "Emoji", tint = MaterialTheme.colorScheme.primary)
                     }
 
@@ -362,27 +387,30 @@ fun ChatScreen(
                         IconButton(
                             onClick = {
                                 // Request permission or start recording
-                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                
-                                val file = File(context.cacheDir, "audio_${System.currentTimeMillis()}.mp3")
-                                audioFile = file
-                                recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                    MediaRecorder(context)
-                                } else {
-                                    @Suppress("DEPRECATION")
-                                    MediaRecorder()
-                                }.apply {
-                                    try {
-                                        setAudioSource(MediaRecorder.AudioSource.MIC)
-                                        setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                                        setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                                        setOutputFile(file.absolutePath)
-                                        prepare()
-                                        start()
-                                        isRecording = true
-                                    } catch (e: Exception) {
-                                        Toast.makeText(context, "Recording failed", Toast.LENGTH_SHORT).show()
+                                val permissionCheck = androidx.core.content.ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                                if (permissionCheck == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                    val file = File(context.cacheDir, "audio_${System.currentTimeMillis()}.mp3")
+                                    audioFile = file
+                                    recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                        MediaRecorder(context)
+                                    } else {
+                                        @Suppress("DEPRECATION")
+                                        MediaRecorder()
+                                    }.apply {
+                                        try {
+                                            setAudioSource(MediaRecorder.AudioSource.MIC)
+                                            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                                            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                                            setOutputFile(file.absolutePath)
+                                            prepare()
+                                            start()
+                                            isRecording = true
+                                        } catch (e: Exception) {
+                                            Toast.makeText(context, "Recording failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 }
                             }
                         ) {
@@ -391,7 +419,6 @@ fun ChatScreen(
                     } else if (isRecording) {
                         IconButton(
                             onClick = {
-                                // Stop and Send Recording
                                 isRecording = false
                                 try {
                                     recorder?.apply {
@@ -557,7 +584,9 @@ fun ChatBubble(
     onDeleteForEveryone: () -> Unit,
     onDeleteForMe: () -> Unit,
     onEdit: () -> Unit,
-    onReply: () -> Unit
+    onReply: () -> Unit,
+    onImageClick: (String) -> Unit,
+    onFileClick: (String) -> Unit
 ) {
     val time = remember(message.timestamp) {
         val sdf = SimpleDateFormat("HH:mm", Locale.getDefault())
@@ -581,14 +610,13 @@ fun ChatBubble(
                 ),
                 shadowElevation = 1.dp,
                 modifier = Modifier.combinedClickable(
-                    onClick = { },
+                    onClick = { /* Handle whole bubble click if needed */ },
                     onLongClick = {
                         showMenu = true
                     }
                 )
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    // Reply info
                     if (message.replyTo != null) {
                         Surface(
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f),
@@ -613,7 +641,8 @@ fun ChatBubble(
                                 contentDescription = null,
                                 modifier = Modifier
                                     .sizeIn(maxWidth = 200.dp, maxHeight = 300.dp)
-                                    .clip(RoundedCornerShape(8.dp)),
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { message.fileUrl?.let { onImageClick(it) } },
                                 contentScale = ContentScale.Crop
                             )
                         }
@@ -621,7 +650,10 @@ fun ChatBubble(
                             AudioPlayer(message.fileUrl ?: "")
                         }
                         "FILE" -> {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.clickable { message.fileUrl?.let { onFileClick(it) } }
+                            ) {
                                 Icon(Icons.Default.AttachFile, null, tint = if(isMe) Color.White else Color.Gray)
                                 Spacer(Modifier.width(8.dp))
                                 Text(
@@ -707,44 +739,72 @@ fun ChatBubble(
 
 @Composable
 fun AudioPlayer(url: String) {
+    val context = LocalContext.current
     var isPlaying by remember { mutableStateOf(false) }
+    var isPreparing by remember { mutableStateOf(false) }
     val mediaPlayer = remember { MediaPlayer() }
     
     DisposableEffect(Unit) {
         onDispose {
-            mediaPlayer.release()
+            try {
+                mediaPlayer.stop()
+                mediaPlayer.release()
+            } catch (e: Exception) { }
         }
     }
 
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
         IconButton(
+            enabled = !isPreparing,
             onClick = {
-                if (isPlaying) {
-                    mediaPlayer.pause()
-                    isPlaying = false
-                } else {
-                    mediaPlayer.reset()
-                    mediaPlayer.setDataSource(url)
-                    mediaPlayer.prepareAsync()
-                    mediaPlayer.setOnPreparedListener { 
-                        it.start()
-                        isPlaying = true
-                    }
-                    mediaPlayer.setOnCompletionListener {
+                try {
+                    if (isPlaying) {
+                        mediaPlayer.pause()
                         isPlaying = false
+                    } else {
+                        if (mediaPlayer.isPlaying || isPreparing) return@IconButton
+                        
+                        isPreparing = true
+                        mediaPlayer.reset()
+                        mediaPlayer.setDataSource(url)
+                        mediaPlayer.prepareAsync()
+                        
+                        mediaPlayer.setOnPreparedListener { 
+                            isPreparing = false
+                            it.start()
+                            isPlaying = true
+                        }
+                        
+                        mediaPlayer.setOnCompletionListener {
+                            isPlaying = false
+                        }
+                        
+                        mediaPlayer.setOnErrorListener { _, what, extra ->
+                            isPreparing = false
+                            isPlaying = false
+                            Toast.makeText(context, "Audio error: $what", Toast.LENGTH_SHORT).show()
+                            true
+                        }
                     }
+                } catch (e: Exception) {
+                    isPreparing = false
+                    Toast.makeText(context, "Cannot play audio: ${e.message}", Toast.LENGTH_SHORT).show()
                 }
             }
         ) {
-            Icon(
-                if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary
-            )
+            if (isPreparing) {
+                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+            } else {
+                Icon(
+                    if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
         }
         
         Text(
-            "Voice Message",
+            if (isPreparing) "Loading..." else "Voice Message",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface
         )
