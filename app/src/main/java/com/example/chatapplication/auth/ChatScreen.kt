@@ -1,6 +1,10 @@
 package com.example.chatapplication.auth
 
+import android.Manifest
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -9,18 +13,20 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Send
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -29,13 +35,34 @@ import java.util.Date
 import java.util.Locale
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import com.example.chatapplication.SupabaseManager
+import io.github.jan.supabase.storage.storage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import android.media.MediaRecorder
+import android.media.MediaPlayer
+import android.os.Build
+
+enum class MessageType {
+    TEXT, IMAGE, FILE, AUDIO
+}
 
 data class Message(
     val messageId: String = "",
     val text: String = "",
     val senderId: String = "",
     val receiverId: String = "",
-    val timestamp: Long = 0
+    val timestamp: Long = 0,
+    val isEdited: Boolean = false,
+    val deletedFor: List<String> = listOf(),
+    val replyTo: String? = null,
+    val replyText: String? = null,
+    val type: String = "TEXT",
+    val fileUrl: String? = null,
+    val fileName: String? = null
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -47,27 +74,49 @@ fun ChatScreen(
     val auth = FirebaseAuth.getInstance()
     val db = FirebaseFirestore.getInstance()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val currentUser = auth.currentUser?.uid ?: ""
+
+    // Permission check state
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (!isGranted) {
+            Toast.makeText(context, "Microphone permission required", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     var messageText by remember { mutableStateOf("") }
     var messages by remember { mutableStateOf(listOf<Message>()) }
     var receiverInfo by remember { mutableStateOf<User?>(null) }
+    
+    // States for Edit and Reply
+    var editingMessage by remember { mutableStateOf<Message?>(null) }
+    var replyingToMessage by remember { mutableStateOf<Message?>(null) }
 
     val listState = rememberLazyListState()
     val roomId = if (currentUser < receiverId) "${currentUser}_$receiverId" else "${receiverId}_$currentUser"
+
+    // Image/File/Voice States
+    var isUploading by remember { mutableStateOf(false) }
+    var isRecording by remember { mutableStateOf(false) }
+    var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var audioFile by remember { mutableStateOf<File?>(null) }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let { uploadFile(it, MessageType.IMAGE, context, db, roomId, currentUser, receiverId, replyingToMessage) { replyingToMessage = null } }
+    }
+    
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let { uploadFile(it, MessageType.FILE, context, db, roomId, currentUser, receiverId, replyingToMessage) { replyingToMessage = null } }
+    }
 
     // Fetch Receiver Info
     LaunchedEffect(receiverId) {
         db.collection("users").document(receiverId).addSnapshotListener { snapshot, error ->
             if (error != null) return@addSnapshotListener
             if (snapshot != null) {
-                receiverInfo = User(
-                    uid = snapshot.id,
-                    name = snapshot.getString("name") ?: "Chat",
-                    email = snapshot.getString("email") ?: "",
-                    status = snapshot.getString("status") ?: "offline",
-                    image = snapshot.getString("image") ?: ""
-                )
+                receiverInfo = snapshot.toObject(User::class.java)
             }
         }
     }
@@ -90,7 +139,14 @@ fun ChatScreen(
                             text = doc.getString("text") ?: "",
                             senderId = doc.getString("senderId") ?: "",
                             receiverId = doc.getString("receiverId") ?: "",
-                            timestamp = doc.getLong("timestamp") ?: 0
+                            timestamp = doc.getLong("timestamp") ?: 0,
+                            isEdited = doc.getBoolean("isEdited") ?: false,
+                            deletedFor = doc.get("deletedFor") as? List<String> ?: listOf(),
+                            replyTo = doc.getString("replyTo"),
+                            replyText = doc.getString("replyText"),
+                            type = doc.getString("type") ?: "TEXT",
+                            fileUrl = doc.getString("fileUrl"),
+                            fileName = doc.getString("fileName")
                         )
                     }
                 }
@@ -173,6 +229,8 @@ fun ChatScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            val visibleMessages = messages.filter { !it.deletedFor.contains(currentUser) }
+            
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
@@ -181,25 +239,76 @@ fun ChatScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(messages) { msg ->
+                items(visibleMessages) { msg ->
                     val isMe = msg.senderId == currentUser
                     ChatBubble(
                         message = msg,
                         isMe = isMe,
-                        onDelete = {
-                            db.collection("chats")
-                                .document(roomId)
-                                .collection("messages")
-                                .document(msg.messageId)
-                                .delete()
-                                .addOnSuccessListener {
-                                    Toast.makeText(context, "Deleted", Toast.LENGTH_SHORT).show()
-                                }
-                                .addOnFailureListener {
-                                    Toast.makeText(context, "Fail: ${it.message}", Toast.LENGTH_SHORT).show()
-                                }
+                        onDeleteForEveryone = {
+                            db.collection("chats").document(roomId).collection("messages").document(msg.messageId).delete()
+                        },
+                        onDeleteForMe = {
+                            db.collection("chats").document(roomId).collection("messages").document(msg.messageId)
+                                .update("deletedFor", msg.deletedFor + currentUser)
+                        },
+                        onEdit = {
+                            editingMessage = msg
+                            messageText = msg.text
+                            replyingToMessage = null
+                        },
+                        onReply = {
+                            replyingToMessage = msg
+                            editingMessage = null
                         }
                     )
+                }
+            }
+
+            // Uploading Indicator
+            if (isUploading) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            // Reply/Edit Preview Bar
+            if (editingMessage != null || replyingToMessage != null) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    tonalElevation = 2.dp
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (editingMessage != null) Icons.Default.Edit else Icons.Default.Reply,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (editingMessage != null) "Editing message" else "Replying to ${if (replyingToMessage?.senderId == currentUser) "yourself" else receiverInfo?.name}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = (editingMessage ?: replyingToMessage)?.text ?: "Media Message",
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = {
+                            editingMessage = null
+                            replyingToMessage = null
+                            messageText = ""
+                        }) {
+                            Icon(Icons.Default.Close, contentDescription = "Cancel", modifier = Modifier.size(20.dp))
+                        }
+                    }
                 }
             }
 
@@ -216,6 +325,18 @@ fun ChatScreen(
                         .imePadding(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    IconButton(onClick = { imagePicker.launch("image/*") }) {
+                        Icon(Icons.Default.Add, contentDescription = "Image", tint = MaterialTheme.colorScheme.primary)
+                    }
+                    
+                    IconButton(onClick = { filePicker.launch("*/*") }) {
+                        Icon(Icons.Default.AttachFile, contentDescription = "File", tint = MaterialTheme.colorScheme.primary)
+                    }
+
+                    IconButton(onClick = { /* Toggle simple emoji picker or insert one */ messageText += "😊" }) {
+                        Icon(Icons.Default.SentimentSatisfiedAlt, contentDescription = "Emoji", tint = MaterialTheme.colorScheme.primary)
+                    }
+
                     TextField(
                         value = messageText,
                         onValueChange = { messageText = it },
@@ -234,36 +355,114 @@ fun ChatScreen(
                         ),
                         maxLines = 4
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    IconButton(
-                        onClick = {
-                            if (messageText.isNotBlank()) {
-                                val currentMessage = messageText
-                                messageText = "" // Clear field immediately for better UX
+                    
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    if (messageText.isBlank() && !isRecording) {
+                        IconButton(
+                            onClick = {
+                                // Request permission or start recording
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                 
-                                val data = hashMapOf(
-                                    "text" to currentMessage,
-                                    "senderId" to currentUser,
-                                    "receiverId" to receiverId,
-                                    "timestamp" to System.currentTimeMillis()
-                                )
-                                
-                                db.collection("chats")
-                                    .document(roomId)
-                                    .collection("messages")
-                                    .add(data)
-                                    .addOnFailureListener { e ->
-                                        // If send fails, restore the text and show error
-                                        messageText = currentMessage
-                                        Toast.makeText(context, "Send Failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                                val file = File(context.cacheDir, "audio_${System.currentTimeMillis()}.mp3")
+                                audioFile = file
+                                recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    MediaRecorder(context)
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    MediaRecorder()
+                                }.apply {
+                                    try {
+                                        setAudioSource(MediaRecorder.AudioSource.MIC)
+                                        setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                                        setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                                        setOutputFile(file.absolutePath)
+                                        prepare()
+                                        start()
+                                        isRecording = true
+                                    } catch (e: Exception) {
+                                        Toast.makeText(context, "Recording failed", Toast.LENGTH_SHORT).show()
                                     }
+                                }
                             }
-                        },
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary)
-                    ) {
-                        Icon(Icons.Default.Send, contentDescription = "Send", tint = MaterialTheme.colorScheme.onPrimary)
+                        ) {
+                            Icon(Icons.Default.Mic, contentDescription = "Record", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    } else if (isRecording) {
+                        IconButton(
+                            onClick = {
+                                // Stop and Send Recording
+                                isRecording = false
+                                try {
+                                    recorder?.apply {
+                                        stop()
+                                        release()
+                                    }
+                                } catch (e: Exception) { }
+                                recorder = null
+                                
+                                audioFile?.let { file ->
+                                    isUploading = true
+                                    scope.launch {
+                                        uploadAudio(file, context, db, roomId, currentUser, receiverId, replyingToMessage) {
+                                            isUploading = false
+                                            replyingToMessage = null
+                                        }
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = "Stop", tint = Color.Red)
+                        }
+                    } else {
+                        IconButton(
+                            onClick = {
+                                if (messageText.isNotBlank()) {
+                                    val currentMessage = messageText
+                                    
+                                    if (editingMessage != null) {
+                                        db.collection("chats")
+                                            .document(roomId)
+                                            .collection("messages")
+                                            .document(editingMessage!!.messageId)
+                                            .update("text", currentMessage, "isEdited", true)
+                                        editingMessage = null
+                                        messageText = ""
+                                    } else {
+                                        messageText = "" 
+                                        
+                                        val data = hashMapOf(
+                                            "text" to currentMessage,
+                                            "senderId" to currentUser,
+                                            "receiverId" to receiverId,
+                                            "timestamp" to System.currentTimeMillis(),
+                                            "isEdited" to false,
+                                            "deletedFor" to listOf<String>(),
+                                            "replyTo" to replyingToMessage?.messageId,
+                                            "replyText" to replyingToMessage?.text,
+                                            "type" to "TEXT"
+                                        )
+                                        
+                                        db.collection("chats")
+                                            .document(roomId)
+                                            .collection("messages")
+                                            .add(data)
+                                            .addOnSuccessListener {
+                                                replyingToMessage = null
+                                            }
+                                            .addOnFailureListener { e ->
+                                                messageText = currentMessage
+                                                Toast.makeText(context, "Send Failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                                            }
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                        ) {
+                            Icon(if (editingMessage != null) Icons.Default.Edit else Icons.Default.Send, contentDescription = "Send", tint = MaterialTheme.colorScheme.onPrimary)
+                        }
                     }
                 }
             }
@@ -271,9 +470,95 @@ fun ChatScreen(
     }
 }
 
+private fun uploadFile(
+    uri: Uri, 
+    type: MessageType, 
+    context: android.content.Context, 
+    db: FirebaseFirestore, 
+    roomId: String, 
+    senderId: String, 
+    receiverId: String,
+    replyTo: Message?,
+    onComplete: () -> Unit
+) {
+    val scope = CoroutineScope(Dispatchers.IO)
+    scope.launch {
+        try {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            if (bytes != null) {
+                val fileName = "file_${System.currentTimeMillis()}_${uri.lastPathSegment}"
+                val bucket = SupabaseManager.client.storage.from("chat_files")
+                bucket.upload(fileName, bytes)
+                val url = bucket.publicUrl(fileName)
+                
+                val data = hashMapOf(
+                    "senderId" to senderId,
+                    "receiverId" to receiverId,
+                    "timestamp" to System.currentTimeMillis(),
+                    "type" to type.name,
+                    "fileUrl" to url,
+                    "fileName" to uri.lastPathSegment,
+                    "replyTo" to replyTo?.messageId,
+                    "replyText" to replyTo?.text
+                )
+                
+                db.collection("chats").document(roomId).collection("messages").add(data)
+                onComplete()
+            }
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "Upload Failed: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+}
+
+private suspend fun uploadAudio(
+    file: File,
+    context: android.content.Context,
+    db: FirebaseFirestore,
+    roomId: String,
+    senderId: String,
+    receiverId: String,
+    replyTo: Message?,
+    onComplete: () -> Unit
+) {
+    try {
+        val bytes = file.readBytes()
+        val fileName = "voice_${System.currentTimeMillis()}.mp3"
+        val bucket = SupabaseManager.client.storage.from("chat_files")
+        bucket.upload(fileName, bytes)
+        val url = bucket.publicUrl(fileName)
+        
+        val data = hashMapOf(
+            "senderId" to senderId,
+            "receiverId" to receiverId,
+            "timestamp" to System.currentTimeMillis(),
+            "type" to "AUDIO",
+            "fileUrl" to url,
+            "replyTo" to replyTo?.messageId,
+            "replyText" to replyTo?.text
+        )
+        
+        db.collection("chats").document(roomId).collection("messages").add(data)
+        onComplete()
+    } catch (e: Exception) {
+        withContext(Dispatchers.Main) {
+            Toast.makeText(context, "Voice Send Failed: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun ChatBubble(message: Message, isMe: Boolean, onDelete: () -> Unit) {
+fun ChatBubble(
+    message: Message,
+    isMe: Boolean,
+    onDeleteForEveryone: () -> Unit,
+    onDeleteForMe: () -> Unit,
+    onEdit: () -> Unit,
+    onReply: () -> Unit
+) {
     val time = remember(message.timestamp) {
         val sdf = SimpleDateFormat("HH:mm", Locale.getDefault())
         sdf.format(Date(message.timestamp))
@@ -303,19 +588,75 @@ fun ChatBubble(message: Message, isMe: Boolean, onDelete: () -> Unit) {
                 )
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Text(
-                        text = message.text,
-                        color = if (isMe) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                        fontSize = 15.sp
-                    )
-                    Text(
-                        text = time,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isMe) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f) else Color.Gray,
-                        modifier = Modifier
-                            .align(Alignment.End)
-                            .padding(top = 4.dp)
-                    )
+                    // Reply info
+                    if (message.replyTo != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        ) {
+                            Text(
+                                text = message.replyText ?: "Media Message",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontStyle = FontStyle.Italic,
+                                modifier = Modifier.padding(8.dp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    when (message.type) {
+                        "IMAGE" -> {
+                            AsyncImage(
+                                model = message.fileUrl,
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .sizeIn(maxWidth = 200.dp, maxHeight = 300.dp)
+                                    .clip(RoundedCornerShape(8.dp)),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
+                        "AUDIO" -> {
+                            AudioPlayer(message.fileUrl ?: "")
+                        }
+                        "FILE" -> {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.AttachFile, null, tint = if(isMe) Color.White else Color.Gray)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = message.fileName ?: "File",
+                                    color = if (isMe) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        }
+                        else -> {
+                            Text(
+                                text = message.text,
+                                color = if (isMe) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                fontSize = 15.sp
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.align(Alignment.End)) {
+                        if (message.isEdited) {
+                            Text(
+                                text = "edited",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isMe) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.5f) else Color.Gray,
+                                fontStyle = FontStyle.Italic
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = time,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isMe) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.7f) else Color.Gray,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
                 }
             }
 
@@ -324,20 +665,88 @@ fun ChatBubble(message: Message, isMe: Boolean, onDelete: () -> Unit) {
                 onDismissRequest = { showMenu = false }
             ) {
                 DropdownMenuItem(
-                    text = { Text("Delete Message") },
+                    text = { Text("Reply") },
                     onClick = {
-                        onDelete()
+                        onReply()
                         showMenu = false
                     },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Default.Delete,
-                            contentDescription = "Delete",
-                            tint = Color.Red
-                        )
-                    }
+                    leadingIcon = { Icon(Icons.Default.Reply, null) }
+                )
+                if (isMe && message.type == "TEXT") {
+                    DropdownMenuItem(
+                        text = { Text("Edit") },
+                        onClick = {
+                            onEdit()
+                            showMenu = false
+                        },
+                        leadingIcon = { Icon(Icons.Default.Edit, null) }
+                    )
+                }
+                if (isMe) {
+                    DropdownMenuItem(
+                        text = { Text("Unsend") },
+                        onClick = {
+                            onDeleteForEveryone()
+                            showMenu = false
+                        },
+                        leadingIcon = { Icon(Icons.Default.Delete, null, tint = Color.Red) }
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("Delete for me") },
+                    onClick = {
+                        onDeleteForMe()
+                        showMenu = false
+                    },
+                    leadingIcon = { Icon(Icons.Default.Delete, null, tint = Color.Red) }
                 )
             }
         }
+    }
+}
+
+@Composable
+fun AudioPlayer(url: String) {
+    var isPlaying by remember { mutableStateOf(false) }
+    val mediaPlayer = remember { MediaPlayer() }
+    
+    DisposableEffect(Unit) {
+        onDispose {
+            mediaPlayer.release()
+        }
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(4.dp)) {
+        IconButton(
+            onClick = {
+                if (isPlaying) {
+                    mediaPlayer.pause()
+                    isPlaying = false
+                } else {
+                    mediaPlayer.reset()
+                    mediaPlayer.setDataSource(url)
+                    mediaPlayer.prepareAsync()
+                    mediaPlayer.setOnPreparedListener { 
+                        it.start()
+                        isPlaying = true
+                    }
+                    mediaPlayer.setOnCompletionListener {
+                        isPlaying = false
+                    }
+                }
+            }
+        ) {
+            Icon(
+                if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        }
+        
+        Text(
+            "Voice Message",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
     }
 }

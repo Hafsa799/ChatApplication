@@ -73,4 +73,9 @@ dependencies {
     implementation("io.github.jan-tennert.supabase:storage-kt:2.5.0")
     implementation("io.ktor:ktor-client-android:2.3.11")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.0")
+
+    // MEDIA & PERMISSIONS
+    implementation("androidx.media3:media3-exoplayer:1.3.1")
+    implementation("androidx.media3:media3-ui:1.3.1")
+    implementation("com.google.accompanist:accompanist-permissions:0.34.0")
 }
